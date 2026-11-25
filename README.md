@@ -61,7 +61,7 @@ SESSION_SECRET=
 | `WEBHOOK_BASE_URL` | URL pública https que o Mercado Pago alcança. Em desenvolvimento use um túnel (`ngrok http 3001`). |
 | `PUBLIC_URL` | Endereço do site, para onde o Mercado Pago devolve o cliente. |
 | `WHATSAPP_NUMBER` | Número da loja, só dígitos, com país e DDD: `55DDDNUMERO`. |
-| `ADMIN_PASSWORD` | Senha do painel `/admin`, validada no servidor. |
+| `ADMIN_PASSWORD` | Senha do painel `/admin`, validada no servidor. Em produção (https), 12+ caracteres. |
 | `SESSION_SECRET` | Segredo da sessão do admin. Use um valor longo e aleatório. |
 | `FEEDBACK_UPLOADS_DIR` | Pasta das fotos enviadas nas opiniões (padrão `data/feedback-uploads`). |
 
@@ -114,6 +114,27 @@ O plano gratuito não serve: ele apaga o banco e as fotos e desliga o site sem v
 
 Depois disso, cada `git push` na branch `main` atualiza o site sozinho (o site fica alguns segundos
 fora do ar durante a troca, por causa do disco).
+
+## Segurança
+
+- **Banco de dados:** todas as consultas usam parâmetros (`?` / `@campo`) do better-sqlite3; nenhum texto
+  vindo do usuário é colado no SQL. Ids de rota são validados (slug, número ou id público de 24 caracteres)
+  antes de chegar ao banco. Há testes que tentam injeção SQL em todas as entradas.
+- **Validação:** todo corpo de requisição passa pelo zod 4 com limites de tamanho; listas grandes são
+  barradas antes da validação; corpos acima do limite (20 KB nas rotas públicas) são recusados.
+- **Cabeçalhos:** Content-Security-Policy (só scripts do próprio site, sem eval, sem iframes de outros
+  sites), HSTS em https, X-Frame-Options, nosniff, Referrer-Policy, Permissions-Policy, COOP e CORP.
+- **Admin:** senha comparada em tempo constante; login limitado por IP, com atraso a cada erro e bloqueio
+  que vale até para a senha certa; sessão em cookie `HttpOnly`, `SameSite=Strict`, `Secure` e com prefixo
+  `__Host-` em https; "Sair" invalida o token; trocar `ADMIN_PASSWORD` derruba todas as sessões;
+  proteção contra CSRF (Origin e Sec-Fetch-Site); o corpo das requisições só é lido depois do login.
+  **Em produção (https) a senha do admin precisa ter 12 ou mais caracteres**, senão o painel não abre.
+- **Uploads:** só PNG, JPEG, WEBP ou GIF, conferidos pela assinatura real do arquivo; nomes aleatórios
+  gerados pelo servidor; servidos com `nosniff` e CSP `sandbox`. Fotos de avaliações ocultas saem do ar.
+- **Pagamentos:** preço sempre recalculado no servidor; webhook com assinatura; o status vem da API do
+  Mercado Pago (nunca do navegador); link de pagamento só para domínios do Mercado Pago.
+- **Dados pessoais:** o e-mail das avaliações nunca é publicado; `.env` e `data/` não vão para o GitHub.
+- **Dependências:** `npm audit` sem vulnerabilidades conhecidas (verificado em novembro de 2026).
 
 ## Estrutura
 

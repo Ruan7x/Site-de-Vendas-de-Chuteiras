@@ -126,7 +126,9 @@ export function createOrdersService({ db, config, mp, log = console, now = () =>
   const safePayUrl = (href) => {
     try {
       const u = new URL(href);
-      if (config.payHostAllowlist.includes(u.hostname)) return u.href;
+      // domínios extras configurados: só https (http apenas para testes locais em 127.0.0.1/localhost)
+      const local = u.hostname === "127.0.0.1" || u.hostname === "localhost";
+      if (config.payHostAllowlist.includes(u.hostname) && (u.protocol === "https:" || (local && u.protocol === "http:"))) return u.href;
       if (u.protocol === "https:" && DEFAULT_PAY_HOSTS.some((re) => re.test(u.hostname))) return u.href;
     } catch {
       /* inválida */

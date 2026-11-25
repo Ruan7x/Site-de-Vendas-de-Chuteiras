@@ -39,7 +39,7 @@ services:
         sync: false
       - key: WHATSAPP_NUMBER
         sync: false
-      - key: ADMIN_PASSWORD
+      - key: ADMIN_PASSWORD       # 12 ou mais caracteres (senha curta bloqueia o painel em produção)
         sync: false
       # Com domínio próprio, preencha PUBLIC_URL (ex.: https://tnsports.com.br).
       # Sem ele, o site usa o endereço .onrender.com automaticamente.

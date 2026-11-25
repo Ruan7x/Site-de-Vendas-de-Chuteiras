@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { openDb } from "../db.js";
 import { createApp, withProductPreview } from "../app.js";
+import { createRateLimiter, parseCookies, readSession, signSession } from "../security.js";
 import { createMercadoPagoClient, verifySignature } from "../mercadopago.js";
 import { loadConfig } from "../config.js";
 import { derivePaymentState } from "../orders.js";
@@ -902,7 +903,10 @@ test("avaliações públicas: aparecem para todos sem e-mail; admin oculta (some
     const img = await fetch(t.base + r.images[0]);
     assert.equal(img.status, 200);
     assert.equal(img.headers.get("x-content-type-options"), "nosniff");
-    assert.equal((await fetch(`${t.base}/api/feedback-images/../../etc/passwd`)).status, 404);
+    // tentativa de sair da pasta: nunca devolve o arquivo do sistema
+    const trav = await fetch(`${t.base}/api/feedback-images/..%2F..%2Fetc%2Fpasswd`);
+    assert.equal(trav.status, 404);
+    assert.ok(!(await trav.text()).includes("root:"));
     assert.equal((await fetch(`${t.base}/api/feedback-images/${"a".repeat(24)}.png`)).status, 404);
 
     // moderação
@@ -920,6 +924,209 @@ test("avaliações públicas: aparecem para todos sem e-mail; admin oculta (some
     await new Promise((res) => setTimeout(res, 50));
     assert.ok(!fs.existsSync(file));
     assert.equal((await t.api("GET", "/api/admin/feedback", undefined, cookie)).json.feedback.length, 1);
+  } finally {
+    t.close();
+  }
+});
+
+// =====================================================================================
+// Segurança: tentativas reais de ataque contra a API
+// =====================================================================================
+
+const tables = (t) => t.db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map((r) => r.name);
+
+test("segurança: injeção SQL em todas as entradas não altera nem vaza o banco", async () => {
+  const t = await setup();
+  try {
+    const before = tables(t);
+    const products = t.db.prepare("SELECT COUNT(*) n FROM products").get().n;
+    const payloads = ["' OR '1'='1", "1; DROP TABLE orders;--", "'); DELETE FROM products;--", "\" OR 1=1 --", "x' UNION SELECT email FROM feedback--"];
+    for (const p of payloads) {
+      const enc = encodeURIComponent(p);
+      // pedido público, pix e cartão
+      assert.equal((await t.api("GET", `/api/orders/${enc}`)).status, 404);
+      assert.equal((await t.api("POST", `/api/orders/${enc}/pix`, { email: "a@b.com" })).status, 404);
+      assert.equal((await t.api("POST", `/api/orders/${enc}/card`)).status, 404);
+      // criação de pedido com produto/cor maliciosos
+      const o = await t.api("POST", "/api/orders", { items: [{ productId: p, size: 40, quantity: 1 }], idempotencyKey: key() });
+      assert.ok([400, 422].includes(o.status), `produto ${p}: ${o.status}`);
+      const c = await t.api("POST", "/api/orders", { items: [{ productId: "velocity-fg", size: 40, quantity: 1, color: p.slice(0, 40) }], idempotencyKey: key() });
+      assert.ok([400, 422].includes(c.status), `cor ${p}: ${c.status}`);
+      // paginação das avaliações e fotos
+      assert.equal((await t.api("GET", `/api/feedback?limit=${enc}&offset=${enc}`)).status, 200);
+      assert.equal((await t.api("GET", `/api/feedback-images/${enc}`)).status, 404);
+      assert.equal((await t.api("GET", `/uploads/${enc}`)).status, 404);
+    }
+    // admin: ids maliciosos nas rotas
+    const cookie = await adminCookie(t);
+    for (const p of payloads) {
+      const enc = encodeURIComponent(p);
+      assert.equal((await t.api("DELETE", `/api/admin/products/${enc}`, undefined, cookie)).status, 404);
+      assert.equal((await t.api("DELETE", `/api/admin/orders/${enc}`, undefined, cookie)).status, 404);
+      assert.equal((await t.api("PATCH", `/api/admin/feedback/${enc}`, { hidden: true }, cookie)).status, 404);
+    }
+    // texto com SQL numa avaliação é guardado literalmente (não executado)
+    const evil = "Ótima'); DROP TABLE feedback;-- <script>alert(1)</script>";
+    const fb = await t.api("POST", "/api/feedback", { rating: 5, comment: evil, name: "Robert'); DROP TABLE orders;--", elapsedMs: 5000 });
+    assert.equal(fb.status, 201);
+    assert.equal(fb.json.review.comment, evil);
+    assert.equal(fb.json.review.name, "Robert'); DROP TABLE orders;--");
+    // nada foi apagado nem criado
+    assert.deepEqual(tables(t), before);
+    assert.equal(t.db.prepare("SELECT COUNT(*) n FROM products").get().n, products);
+  } finally {
+    t.close();
+  }
+});
+
+test("segurança: XSS no nome do produto sai escapado na prévia do link; imagem com 'javascript:' é recusada", async () => {
+  const t = await setup();
+  try {
+    const cookie = await adminCookie(t);
+    const xss = `Chuteira "><script>alert(1)</script>`;
+    const created = await t.api("POST", "/api/admin/products", { name: xss, category: "Campo", price: 10, sizes: [40], imageData: png() }, cookie);
+    assert.equal(created.status, 201);
+    const html = withProductPreview("<html><head><title>x</title></head></html>", created.json, "https://loja.example.com");
+    assert.ok(!html.includes("<script>alert(1)</script>"));
+    assert.match(html, /&lt;script&gt;/);
+    for (const image of ["javascript:alert(1)", "data:text/html,<b>x</b>", "/uploads/../../.env", "//evil.example.com/x.png", 'https://x.com/a.png" onerror="alert(1)', "http://inseguro.com/a.png"]) {
+      const r = await t.api("POST", "/api/admin/products", { name: "X", category: "Campo", price: 10, sizes: [40], image }, cookie);
+      assert.equal(r.status, 422, `imagem aceita indevidamente: ${image}`);
+    }
+    assert.equal((await t.api("POST", "/api/admin/products", { name: "Y", category: "Campo", price: 10, sizes: [40], image: "https://cdn.example.com/chuteira.jpg" }, cookie)).status, 201);
+  } finally {
+    t.close();
+  }
+});
+
+test("segurança: cabeçalhos (CSP, anti-clickjacking, HSTS em https) e respostas sem detalhes internos", async () => {
+  const t = await setup();
+  try {
+    const r = await t.api("GET", "/api/health");
+    assert.deepEqual(r.json, { ok: true });
+    const h = r.headers;
+    assert.equal(h.get("x-powered-by"), null);
+    assert.match(h.get("content-security-policy"), /script-src 'self'/);
+    assert.match(h.get("content-security-policy"), /frame-ancestors 'none'/);
+    assert.match(h.get("content-security-policy"), /object-src 'none'/);
+    assert.equal(h.get("x-frame-options"), "DENY");
+    assert.equal(h.get("x-content-type-options"), "nosniff");
+    assert.equal(h.get("cross-origin-opener-policy"), "same-origin-allow-popups");
+    assert.equal(h.get("cache-control"), "no-store");
+    assert.equal(h.get("strict-transport-security"), null); // http local: sem HSTS
+  } finally {
+    t.close();
+  }
+  const s = await setup({ PUBLIC_URL: "https://loja.example.com", ADMIN_PASSWORD: "uma-senha-bem-forte-123" });
+  try {
+    const r = await s.api("GET", "/api/health");
+    assert.match(r.headers.get("strict-transport-security"), /max-age=31536000/);
+    assert.match(r.headers.get("content-security-policy"), /upgrade-insecure-requests/);
+    // cookie do admin com prefixo __Host- (Secure, sem Domain)
+    const login = await s.api("POST", "/api/admin/login", { password: "uma-senha-bem-forte-123" });
+    assert.match(login.headers.get("set-cookie"), /^__Host-tn_admin=.*; Path=\/; HttpOnly; SameSite=Strict; Secure/);
+  } finally {
+    s.close();
+  }
+});
+
+test("segurança: admin — força bruta, senha fraca, CSRF, sessão revogada e corpo grande sem login", async () => {
+  // senha fraca em site publicado: o painel não abre
+  const weak = await setup({ PUBLIC_URL: "https://loja.example.com", ADMIN_PASSWORD: "ruan" });
+  try {
+    const r = await weak.api("POST", "/api/admin/login", { password: "ruan" });
+    assert.equal(r.status, 503);
+    assert.equal(r.json.error, "weak_admin_password");
+  } finally {
+    weak.close();
+  }
+
+  const t = await setup();
+  try {
+    // CSRF: pedido vindo de outro site é recusado (Origin e Sec-Fetch-Site)
+    assert.equal((await t.api("POST", "/api/admin/login", { password: "s3cret-pass" }, { origin: "https://evil.example.com" })).status, 403);
+    assert.equal((await t.api("POST", "/api/admin/login", { password: "s3cret-pass" }, { "sec-fetch-site": "cross-site" })).status, 403);
+    const cookie = await adminCookie(t);
+    assert.equal((await t.api("DELETE", "/api/admin/orders/1", undefined, { ...cookie, "sec-fetch-site": "cross-site" })).status, 403);
+
+    // sem login, um corpo de 5 MB é recusado sem ser lido (401, não 413)
+    const big = JSON.stringify({ name: "x".repeat(5 * 1024 * 1024) });
+    assert.equal((await t.api("POST", "/api/admin/products", big)).status, 401);
+    // cookie malformado não derruba o servidor
+    assert.equal((await t.api("GET", "/api/admin/orders", undefined, { cookie: "tn_admin=%E0%A4%A" })).status, 401);
+    // token adulterado
+    const forged = cookie.cookie.replace(/\.[^.]+$/, ".AAAA");
+    assert.equal((await t.api("GET", "/api/admin/orders", undefined, { cookie: forged })).status, 401);
+
+    // sair invalida o token (mesmo se alguém tiver copiado o cookie)
+    assert.equal((await t.api("GET", "/api/admin/orders", undefined, cookie)).status, 200);
+    await t.api("POST", "/api/admin/logout", undefined, cookie);
+    assert.equal((await t.api("GET", "/api/admin/orders", undefined, cookie)).status, 401);
+
+    // força bruta: depois do limite, nem a senha certa passa (bloqueio antes da comparação)
+    const statuses = [];
+    for (let i = 0; i < 12; i++) {
+      const r = await t.api("POST", "/api/admin/login", { password: `chute-${i}` });
+      statuses.push(r.status);
+      if (r.status === 429) break;
+    }
+    assert.ok(statuses.includes(401), "senhas erradas devem dar 401 antes do bloqueio");
+    assert.equal(statuses.at(-1), 429, "depois de várias tentativas, o IP é bloqueado");
+    const blocked = await t.api("POST", "/api/admin/login", { password: "s3cret-pass" });
+    assert.equal(blocked.status, 429);
+  } finally {
+    t.close();
+  }
+});
+
+test("segurança: sessão do admin cai quando a senha muda; limitador consulta sem contar", () => {
+  const secret = "s".repeat(32);
+  const tok = signSession(secret, 60_000, "senha-antiga-123");
+  assert.ok(readSession(secret, tok, "senha-antiga-123"));
+  assert.equal(readSession(secret, tok, "senha-nova-456789"), null);
+  assert.equal(readSession("outro-segredo".repeat(3), tok, "senha-antiga-123"), null);
+  assert.equal(readSession(secret, `${tok}.extra`, "senha-antiga-123"), null);
+  assert.equal(readSession(secret, "x".repeat(600), "senha-antiga-123"), null);
+  const rl = createRateLimiter({ windowMs: 60_000, max: 2 });
+  assert.equal(rl.peek("ip"), 0);
+  rl.consume("ip");
+  rl.consume("ip");
+  assert.ok(rl.peek("ip") > 0);
+  assert.deepEqual(Object.keys(parseCookies("a=%E0%A4%A; b=ok")), ["b"]);
+});
+
+test("segurança: uploads só servem imagens geradas pelo servidor; envios gigantes são barrados", async () => {
+  const t = await setup();
+  try {
+    // arquivos internos nunca são servidos (com o site compilado, estes endereços recebem a página inicial)
+    for (const p of ["/uploads/..%2F..%2Fpackage.json", "/uploads/.env", "/uploads/x.html", "/uploads/" + "a".repeat(24) + ".svg"]) {
+      assert.equal((await t.api("GET", p)).status, 404, p);
+    }
+    for (const p of ["/.env", "/server/config.js", "/package.json", "/data/tn-sports.db", "/%2e%2e/%2e%2e/etc/passwd"]) {
+      const r = await fetch(t.base + p);
+      const body = await r.text();
+      assert.ok(r.status === 404 || /^<!doctype html>/i.test(body.trim()), `${p}: ${r.status}`);
+      for (const secret of ["MP_ACCESS_TOKEN=", "ADMIN_PASSWORD=", "loadConfig", '"dependencies"', "SQLite format", "root:"])
+        assert.ok(!body.includes(secret), `${p} vazou "${secret}"`);
+    }
+    const cookie = await adminCookie(t);
+    const created = await t.api("POST", "/api/admin/products", { name: "Img", category: "Campo", price: 10, sizes: [40], imageData: png() }, cookie);
+    const img = await fetch(t.base + created.json.image);
+    assert.equal(img.status, 200);
+    assert.equal(img.headers.get("content-type"), "image/png");
+    assert.match(img.headers.get("content-security-policy"), /sandbox/);
+    // HTML disfarçado de imagem é recusado
+    const fake = "data:image/png;base64," + Buffer.from("<html><script>alert(1)</script></html>").toString("base64");
+    assert.equal((await t.api("POST", "/api/admin/products", { name: "F", category: "Campo", price: 10, sizes: [40], imageData: fake }, cookie)).status, 422);
+    // lista gigante nas avaliações é barrada antes da validação (sem estourar memória)
+    const started = Date.now();
+    const huge = await t.api("POST", "/api/feedback", { rating: 5, comment: "ataque de memória", images: Array(200_000).fill(1), elapsedMs: 5000 });
+    assert.equal(huge.status, 400);
+    assert.ok(Date.now() - started < 15_000); // recusa rápida (folga para máquinas lentas)
+    // corpo acima do limite nas rotas públicas
+    assert.equal((await t.api("POST", "/api/orders", JSON.stringify({ items: [], idempotencyKey: "x".repeat(30 * 1024) }))).status, 413);
+    // JSON quebrado
+    assert.equal((await t.api("POST", "/api/orders", "{nao é json")).status, 400);
   } finally {
     t.close();
   }

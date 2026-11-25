@@ -7,12 +7,39 @@ import { ADMIN_STATUSES, HttpError, createOrdersService } from "./orders.js";
 import { createMercadoPagoClient } from "./mercadopago.js";
 import { IMAGE_NAME_RE, decodeDataUrlImage, saveDataUrlImage, writeImage } from "./uploads.js";
 import {
-  PUBLIC_ID_RE, createRateLimiter, parseCookies, safeEqual, sha256Hex, signSession, verifySession,
+  PUBLIC_ID_RE, createRateLimiter, createRevocationList, parseCookies, readSession, safeEqual, sha256Hex, signSession,
 } from "./security.js";
 
 const CATEGORIES = ["Campo", "Society"];
-const SESSION_COOKIE = "tn_admin";
 const SESSION_TTL = 8 * 3600_000;
+/** Senha mínima do admin quando o site está publicado (https). */
+export const MIN_ADMIN_PASSWORD = 12;
+const PRODUCT_ID_RE = /^[a-z0-9-]{1,80}$/;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Política de segurança de conteúdo (CSP): o navegador só executa scripts do próprio site, não deixa
+ * o site ser aberto dentro de outro (clickjacking) e bloqueia plugins e formulários para fora.
+ */
+export function buildCsp(https) {
+  return [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' data: https://fonts.gstatic.com",
+    "img-src 'self' data: blob: https:",
+    "connect-src 'self'",
+    "media-src 'self'",
+    "object-src 'none'",
+    "frame-src 'none'",
+    "worker-src 'self'",
+    "manifest-src 'self'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+    ...(https ? ["upgrade-insecure-requests"] : []),
+  ].join("; ");
+}
 
 const productSchema = z
   .object({
@@ -54,7 +81,13 @@ const feedbackSchema = z.object({
 const clean = (s) => (s ?? "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "").trim();
 const slugify = (v) =>
   v.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)+/g, "").slice(0, 60);
-const validImageRef = (s) => (s.startsWith("/") && !s.startsWith("//")) || /^https:\/\//.test(s);
+// Imagem do catálogo: arquivo enviado (/uploads/...), foto do próprio site (/products/...) ou https://
+// sem aspas, espaços, "\\" ou "..": nada que escape do atributo src ou saia das pastas públicas.
+const validImageRef = (s) =>
+  typeof s === "string" &&
+  s.length <= 500 &&
+  ((/^\/[A-Za-z0-9._/-]+$/.test(s) && !s.includes("..") && !s.startsWith("//")) ||
+    /^https:\/\/[A-Za-z0-9.-]+(:\d+)?\/[A-Za-z0-9._~%!$&'()*+,;=:@/?#-]*$/.test(s));
 
 const escapeAttr = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -102,16 +135,35 @@ export function createApp({ db, config, mp, log = console }) {
   app.set("trust proxy", config.trustProxy);
   const orders = createOrdersService({ db, config, mp, log });
   app.locals.orders = orders;
+  const https = config.publicUrl.startsWith("https://");
+  const csp = buildCsp(https);
+  // "__Host-" faz o navegador exigir Secure, Path=/ e nenhum Domain: o cookie não vaza para subdomínios.
+  const SESSION_COOKIE = config.secureCookies ? "__Host-tn_admin" : "tn_admin";
+  const revoked = createRevocationList();
 
+  // ---------- cabeçalhos de segurança em todas as respostas ----------
   app.use((req, res, next) => {
-    res.set({ "X-Content-Type-Options": "nosniff", "Referrer-Policy": "strict-origin-when-cross-origin", "X-Frame-Options": "DENY" });
+    res.set({
+      "Content-Security-Policy": csp,
+      "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "DENY",
+      "Referrer-Policy": "strict-origin-when-cross-origin",
+      "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()",
+      // mantém a ligação com a aba do Mercado Pago aberta pelo site (para fechá-la), mas isola o resto
+      "Cross-Origin-Opener-Policy": "same-origin-allow-popups",
+      "Cross-Origin-Resource-Policy": "same-origin",
+      "X-Permitted-Cross-Domain-Policies": "none",
+      "Origin-Agent-Cluster": "?1",
+    });
+    if (https) res.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    if (req.path.startsWith("/api/")) res.set("Cache-Control", "no-store");
     next();
   });
 
   const limit = (windowMs, max, key) => createRateLimiter({ windowMs, max, key });
   const rl = {
     orderCreate: limit(60_000, 10), orderRead: limit(60_000, 120), orderRetry: limit(60_000, 10), pix: limit(60_000, 10),
-    webhook: limit(60_000, 600), login: limit(15 * 60_000, 10), admin: limit(60_000, 120),
+    webhook: limit(60_000, 600), login: limit(15 * 60_000, 10), loginFail: limit(60 * 60_000, 20), admin: limit(60_000, 120),
     feedbackAttempts: limit(3600_000, 60), feedbackStored: limit(3600_000, 5), feedbackGlobal: limit(3600_000, 200, () => "all"),
   };
 
@@ -126,6 +178,10 @@ export function createApp({ db, config, mp, log = console }) {
 
   // ---------- feedback (antes do parser global: aceita fotos em base64, até 3 de 2,5 MB) ----------
   app.post("/api/feedback", rl.feedbackAttempts, express.json({ limit: "12mb" }), (req, res) => {
+    // barra listas gigantes antes de validar (evita gasto de memória na validação)
+    if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) throw new HttpError(400, "invalid_body", "Dados inválidos.");
+    if (req.body.images !== undefined && (!Array.isArray(req.body.images) || req.body.images.length > 3))
+      throw new HttpError(400, "too_many_images", "Envie no máximo 3 fotos.");
     const d = feedbackSchema.parse(req.body);
     if (d.website) return res.status(201).json({ ok: true }); // bot: finge sucesso, não grava
     if (d.elapsedMs !== undefined && d.elapsedMs < 1500)
@@ -155,9 +211,13 @@ export function createApp({ db, config, mp, log = console }) {
 
   // ---------- admin (sessão assinada em cookie HttpOnly) ----------
   const admin = express.Router();
-  admin.use(express.json({ limit: "25mb" })); // foto principal + fotos das cores
-  const isAdmin = (req) => verifySession(config.sessionSecret, parseCookies(req.headers.cookie)[SESSION_COOKIE]);
+  const session = (req) =>
+    readSession(config.sessionSecret, parseCookies(req.headers.cookie)[SESSION_COOKIE], config.adminPassword, revoked);
+  const isAdmin = (req) => !!config.adminPassword && session(req) !== null;
+  // Bloqueia pedidos vindos de outros sites (CSRF): confere Origin e o cabeçalho Sec-Fetch-Site do navegador.
   const sameOrigin = (req) => {
+    const site = req.get("sec-fetch-site");
+    if (site && site !== "same-origin" && site !== "none") return false;
     const o = req.get("origin");
     if (!o) return true;
     try {
@@ -166,26 +226,49 @@ export function createApp({ db, config, mp, log = console }) {
     } catch { return false; }
   };
   const cookieOpts = () => `Path=/; HttpOnly; SameSite=Strict${config.secureCookies ? "; Secure" : ""}`;
+  const weakPassword = () => config.publicHttps && config.adminPassword.length < MIN_ADMIN_PASSWORD;
 
-  admin.post("/login", rl.login, (req, res) => {
+  admin.post("/login", rl.login, express.json({ limit: "2kb" }), async (req, res) => {
     if (!sameOrigin(req)) throw new HttpError(403, "bad_origin", "Origem não permitida.");
     if (!config.adminPassword) throw new HttpError(503, "admin_disabled", "Defina ADMIN_PASSWORD no servidor para habilitar o painel.");
-    const pw = typeof req.body?.password === "string" ? req.body.password : "";
-    if (!safeEqual(pw, config.adminPassword)) throw new HttpError(401, "invalid_credentials", "Senha incorreta.");
-    res.set("Set-Cookie", `${SESSION_COOKIE}=${signSession(config.sessionSecret, SESSION_TTL)}; ${cookieOpts()}; Max-Age=${SESSION_TTL / 1000}`);
+    if (weakPassword())
+      throw new HttpError(
+        503,
+        "weak_admin_password",
+        `Por segurança, o painel exige uma senha de ${MIN_ADMIN_PASSWORD}+ caracteres. Troque ADMIN_PASSWORD no servidor.`,
+      );
+    // IP com muitas senhas erradas fica bloqueado ANTES da comparação (nem um acerto passa)
+    const blocked = rl.loginFail.peek(req.ip);
+    if (blocked) {
+      res.set("Retry-After", String(blocked));
+      throw new HttpError(429, "too_many_attempts", "Muitas tentativas erradas. Aguarde e tente mais tarde.");
+    }
+    const pw = typeof req.body?.password === "string" ? req.body.password.slice(0, 256) : "";
+    if (!safeEqual(pw, config.adminPassword)) {
+      // cada erro conta e atrasa a resposta: tentar senhas no "chute" fica lento demais
+      rl.loginFail.consume(req.ip);
+      log.warn?.(`[admin] login recusado (ip ${req.ip})`);
+      await sleep(600 + Math.floor(Math.random() * 400));
+      throw new HttpError(401, "invalid_credentials", "Senha incorreta.");
+    }
+    res.set("Set-Cookie", `${SESSION_COOKIE}=${signSession(config.sessionSecret, SESSION_TTL, config.adminPassword)}; ${cookieOpts()}; Max-Age=${SESSION_TTL / 1000}`);
     res.json({ ok: true });
   });
   admin.post("/logout", (req, res) => {
+    const s = session(req);
+    if (s) revoked.add(s.jti, s.exp); // o token deixa de valer mesmo que alguém tenha copiado
     res.set("Set-Cookie", `${SESSION_COOKIE}=; ${cookieOpts()}; Max-Age=0`);
     res.json({ ok: true });
   });
   admin.get("/session", (req, res) => res.json({ authenticated: isAdmin(req) }));
 
+  // Daqui para baixo só com login. O corpo (que pode ter fotos) só é lido DEPOIS de conferir o login.
   admin.use(rl.admin, (req, res, next) => {
     if (!isAdmin(req)) throw new HttpError(401, "unauthorized", "Faça login para continuar.");
     if (req.method !== "GET" && !sameOrigin(req)) throw new HttpError(403, "bad_origin", "Origem não permitida.");
     next();
   });
+  admin.use(express.json({ limit: "25mb" })); // foto principal + fotos das cores
 
   const uniqueProductId = (name) => {
     const base = slugify(name) || "chuteira";
@@ -227,6 +310,11 @@ export function createApp({ db, config, mp, log = console }) {
        VALUES (@id,@name,@line,@category,@price_cents,@old_price_cents,@image,@colorway,@colors,@tag,@description,@sizes,@pos,@now,@now)`,
     ).run({ ...v, id, pos, now });
     res.status(201).json(productToApi(db.prepare("SELECT * FROM products WHERE id=?").get(id)));
+  });
+  admin.param("id", (req, res, next, id) => {
+    // ids de produto são slugs; ids de pedido/avaliação são números: nada além disso chega ao banco
+    if (!PRODUCT_ID_RE.test(id)) throw new HttpError(404, "not_found", "Não encontrado.");
+    next();
   });
   admin.put("/products/:id", (req, res) => {
     if (!db.prepare("SELECT 1 FROM products WHERE id=?").get(req.params.id)) throw new HttpError(404, "not_found", "Produto não encontrado.");
@@ -323,7 +411,7 @@ export function createApp({ db, config, mp, log = console }) {
     });
   });
 
-  app.get("/api/health", (req, res) => res.json({ ok: true, payments: mp.configured, env: config.mpEnv }));
+  app.get("/api/health", (req, res) => res.json({ ok: true })); // sem detalhes internos
   app.get("/api/products", (req, res) => {
     res.set("Cache-Control", "no-store");
     res.json({ products: db.prepare("SELECT * FROM products ORDER BY position, created_at").all().map(productToApi) });
@@ -376,15 +464,22 @@ export function createApp({ db, config, mp, log = console }) {
   app.use("/api", (req, res) => res.status(404).json({ error: "not_found", message: "Rota não encontrada." }));
 
   // ---------- arquivos estáticos ----------
-  app.use("/uploads", express.static(config.uploadsDir, { maxAge: "7d", fallthrough: false, index: false }));
+  app.get("/uploads/:name", (req, res) => {
+    if (!IMAGE_NAME_RE.test(req.params.name)) return res.status(404).json({ error: "not_found" });
+    res.set({ "Cache-Control": "public, max-age=604800", "Content-Security-Policy": "default-src 'none'; sandbox" });
+    res.sendFile(req.params.name, { root: config.uploadsDir, dotfiles: "deny" }, (err) => {
+      if (err && !res.headersSent) res.status(404).json({ error: "not_found" });
+    });
+  });
+  app.use("/uploads", (req, res) => res.status(404).json({ error: "not_found" }));
   if (fs.existsSync(config.distDir)) {
-    app.use(express.static(config.distDir, { index: false, maxAge: "1h" }));
+    app.use(express.static(config.distDir, { index: false, maxAge: "1h", dotfiles: "ignore" }));
     const indexHtml = fs.readFileSync(path.join(config.distDir, "index.html"), "utf8");
     app.use((req, res, next) => {
-      if (req.method !== "GET") return next();
+      if (req.method !== "GET" && req.method !== "HEAD") return next();
       // Na página de um produto, a prévia do link (WhatsApp, redes sociais) mostra a foto e o nome dele.
-      const m = /^\/produtos\/([^/]+)\/?$/.exec(req.path);
-      const p = m ? db.prepare("SELECT * FROM products WHERE id=?").get(decodeURIComponent(m[1])) : null;
+      const m = /^\/produtos\/([a-z0-9-]{1,80})\/?$/.exec(req.path);
+      const p = m ? db.prepare("SELECT * FROM products WHERE id=?").get(m[1]) : null;
       res.type("html").setHeader("Cache-Control", "no-cache");
       const cor = typeof req.query.cor === "string" ? req.query.cor : undefined;
       res.send(p ? withProductPreview(indexHtml, productToApi(p), config.publicUrl, cor) : indexHtml);
@@ -400,6 +495,7 @@ export function createApp({ db, config, mp, log = console }) {
     if (err?.type === "entity.too.large") return res.status(413).json({ error: "too_large", message: "Requisição grande demais." });
     if (err?.type === "entity.parse.failed") return res.status(400).json({ error: "invalid_json", message: "JSON inválido." });
     if (err?.code === "ENOENT" || err?.status === 404) return res.status(404).json({ error: "not_found" });
+    if (err instanceof URIError || err?.status === 400) return res.status(400).json({ error: "bad_request", message: "Requisição inválida." });
     log.error("[erro]", err);
     res.status(500).json({ error: "server_error", message: "Erro interno. Tente novamente." });
   });
